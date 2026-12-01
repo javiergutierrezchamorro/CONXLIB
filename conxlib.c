@@ -123,8 +123,45 @@
 #endif
 
 #if ((__WIN32__) || (__WINDOWS__) || (__NT__)) || (_WIN32)
-        #define _conioxlib_getdisk()            (_getdrive() - 1)
-        #define _conioxlib_setdisk(d)   _chdrive((d) + 1)
+        /* Current drive and drive switching without _getdrive()/_chdrive(): the
+           UCRT headers of the current Windows SDKs do not declare those two in
+           <direct.h> (warning C4013), while GetCurrentDirectoryA (windows.h) and
+           _chdir() (direct.h) are always declared there. _chdir("X:\\") also
+           selects X: as the current drive, so the behaviour of _chdrive() and
+           the 0=A..25=Z range of _getdrive()-1 are preserved. */
+        static unsigned char _conioxlib_curdrive(void)
+        {
+                char curdir[1024];
+                DWORD n;
+
+                n = GetCurrentDirectoryA((DWORD) sizeof(curdir), curdir);
+                if ((n >= 3) && (n < (DWORD) sizeof(curdir)) && (curdir[1] == ':'))
+                {
+                        if ((curdir[0] >= 'A') && (curdir[0] <= 'Z'))
+                        {
+                                return((unsigned char) (curdir[0] - 'A'));
+                        }
+                        if ((curdir[0] >= 'a') && (curdir[0] <= 'z'))
+                        {
+                                return((unsigned char) (curdir[0] - 'a'));
+                        }
+                }
+                return(0);
+        }
+
+        static void _conioxlib_changedrive(unsigned char d)
+        {
+                char root[4];
+
+                root[0] = (char) ('A' + (d & 31));
+                root[1] = ':';
+                root[2] = '\\';
+                root[3] = 0;
+                _chdir(root);
+        }
+
+        #define _conioxlib_getdisk()            _conioxlib_curdrive()
+        #define _conioxlib_setdisk(d)   _conioxlib_changedrive((unsigned char) (d))
         #define _conioxlib_chdir(p)             _chdir(p)
         #define _conioxlib_getcwd(p, n) _getcwd(p, n)
 #endif
@@ -509,6 +546,17 @@ static void _conioxlib_box_darken(unsigned short x1, unsigned short y1, unsigned
            box()'s malloc is always 8-byte aligned. */
         n = (unsigned int) (x2 - x1 + 1) * (unsigned int) (y2 - y1 + 1);
         cells = (unsigned short *) tmp;
+        /* Win64: 4 cells (8 bytes) per iteration on the 8-byte aligned buffer */
+#if defined(_WIN64)
+        while (n >= 4)
+        {
+                unsigned long long quad = *((unsigned long long *) cells);
+                quad = (quad & 0x00FF00FF00FF00FFULL) | 0x0800080008000800ULL;
+                *((unsigned long long *) cells) = quad;
+                cells += 4;
+                n -= 4;
+        }
+#endif
         /* Process pairs via unsigned long: mask 0x00FF00FF keeps chars, 0x08000800 sets attr */
         while (n >= 2)
         {
@@ -1397,10 +1445,15 @@ static void _conioxlib_pollkey_refresh (void)
 #define MOUSE_WHEELED   0x0004
 #endif
 
-/* Open Watcom / older SDKs lack prototypes; WINAPI (stdcall) so linker resolves GetConsoleWindow@0 not GetConsoleWindow_ */
+/* Open Watcom / older SDKs lack prototypes; WINAPI (stdcall) so linker resolves GetConsoleWindow@0 not GetConsoleWindow_.
+   MSVC must NOT redeclare them: its SDK already declares the three with
+   __declspec(dllimport) (consoleapi3.h / winuser.h) and this second plain
+   declaration is "inconsistent DLL linkage" (warning C4273). */
+#if !defined(_MSC_VER)
 HWND WINAPI GetConsoleWindow(void);
 SHORT WINAPI GetAsyncKeyState(int vKey);
 BOOL WINAPI GetCurrentConsoleFont(HANDLE hConsoleOutput, BOOL bMaximumWindow, PCONSOLE_FONT_INFO lpConsoleCurrentFont);
+#endif
 
 /* Button edges for asynchronous polling (Windows Terminal does not deliver
    mouse events through ReadConsoleInput); GetDoubleClickTime sets the double click */
@@ -3617,7 +3670,7 @@ static unsigned char _conioxlib_checklist (unsigned short x1, unsigned short y1,
                                 }
                         }
                         /* Left button */
-                        if ((conioxlib_mousestatus.lclick != 0) && (conioxlib_mousestatus.x >= x1) && (conioxlib_mousestatus.x <= (x1 + 20)) && (conioxlib_mousestatus.y >= y1))
+                        if ((conioxlib_mousestatus.lclick != 0) && (conioxlib_mousestatus.x >= (unsigned int) x1) && (conioxlib_mousestatus.x <= (unsigned int) x1 + 20u) && (conioxlib_mousestatus.y >= (unsigned int) y1))
                         {
                                 x = ((int) conioxlib_mousestatus.y - (int) y1) / separation;
                                 if ((x >= 0) && (x < noptions))
@@ -3817,7 +3870,7 @@ void interrupt error (unsigned int bp, unsigned int di, unsigned int si, unsigne
                                                                                 "Terminate the execution of the program                              "};
 
         err = di & 0x00FF;
-        { struct text_info _ti; gettextinfo(&_ti); oldx = _ti.curx; oldy = _ti.cury; }
+        { struct text_info _ti; gettextinfo(&_ti); oldx = (unsigned char) _ti.curx; oldy = (unsigned char) _ti.cury; }
         gettext(8, 10, 70, 16, err_oldb);
         box(8, 10, 68, 15, CONIOXLIB_ATTR(WHITE, RED), A_DOUBLE, "Error", 1);
         cputsc(8, 68, 11, "A fatal error occurred");
@@ -3870,7 +3923,7 @@ unsigned char conioxlib_view (unsigned short x1, unsigned short y1, unsigned sho
         {
                 return(0);
         }
-        { struct text_info _ti; gettextinfo(&_ti); oldx = _ti.curx; oldy = _ti.cury; }
+        { struct text_info _ti; gettextinfo(&_ti); oldx = (unsigned char) _ti.curx; oldy = (unsigned char) _ti.cury; }
         _conioxlib_hint("ENTER / ESC close; arrows and pages move");
         box(x1, y1, x2, y2, atr0, A_DOUBLE, title, 3);
         _conioxlib_draw_vscroll(x2, (unsigned short)(y1 + 1), (unsigned short)(y2 - 1), atr0);
@@ -3964,7 +4017,7 @@ unsigned char conioxlib_view (unsigned short x1, unsigned short y1, unsigned sho
                                         {
                                                 key = KBD_DOWN;
                                         }
-                                        else if ((conioxlib_mousestatus.y >= y1 + 2) && (conioxlib_mousestatus.y <= y2 - 2) && (y2 - y1 > 4) && (last != 0))
+                                        else if ((conioxlib_mousestatus.y >= (unsigned int) (y1 + 2)) && (conioxlib_mousestatus.y <= (unsigned int) (y2 - 2)) && (y2 - y1 > 4) && (last != 0))
                                         {
                                                 ini = (conioxlib_mousestatus.y - y1 - 2) * maxini / (y2 - y1 - 4);
                                                 key = 0x1312;
@@ -4479,7 +4532,7 @@ static unsigned char _conioxlib_help_view (unsigned short x1, unsigned short y1,
         {
                 return(0);
         }
-        { struct text_info _ti; gettextinfo(&_ti); oldx = _ti.curx; oldy = _ti.cury; }
+        { struct text_info _ti; gettextinfo(&_ti); oldx = (unsigned char) _ti.curx; oldy = (unsigned char) _ti.cury; }
         _conioxlib_hint("ENTER follow; TAB/RIGHT next; SHIFT-TAB/LEFT prev; ESC close");
         /* TV help window: white-on-blue double frame, with the title prefixed by 0x11
            (solid left arrow) like Turbo C++ did. The frame attr is forced so a
@@ -4649,7 +4702,7 @@ static unsigned char _conioxlib_help_view (unsigned short x1, unsigned short y1,
                                         {
                                                 key = KBD_DOWN;
                                         }
-                                        else if ((conioxlib_mousestatus.y >= y1 + 3) && (conioxlib_mousestatus.y <= y2 - 2) && (y2 - y1 > 5) && (last != 0))
+                                        else if ((conioxlib_mousestatus.y >= (unsigned int) (y1 + 3)) && (conioxlib_mousestatus.y <= (unsigned int) (y2 - 2)) && (y2 - y1 > 5) && (last != 0))
                                         {
                                                 ini = (conioxlib_mousestatus.y - y1 - 3) * maxini / (y2 - y1 - 5);
                                                 key = 0x1312;
@@ -5168,7 +5221,10 @@ unsigned char conioxlib_filemultiselector (unsigned char *sdisk, char *sdir, str
         _conioxlib_ffblk ffblk;
 #endif
 #if ((__WIN32__) || (__WINDOWS__) || (__NT__)) || (_WIN32)
-        WIN32_FIND_DATA ffd;
+        /* ANSI form: the whole selector works on char buffers and the -A APIs, so the
+           struct must match them even when the project defines UNICODE (plain
+           WIN32_FIND_DATA would be the W form: C4133 + WCHAR names) */
+        WIN32_FIND_DATAA ffd;
         FILETIME ft;
         SYSTEMTIME st;
         void *h;
@@ -5215,7 +5271,7 @@ unsigned char conioxlib_filemultiselector (unsigned char *sdisk, char *sdir, str
         {
                 return(0);
         }
-        { struct text_info _ti; gettextinfo(&_ti); oldx = _ti.curx; oldy = _ti.cury; }
+        { struct text_info _ti; gettextinfo(&_ti); oldx = (unsigned char) _ti.curx; oldy = (unsigned char) _ti.cury; }
         /* Enumerate drives into far static scratch (shared with fileselector) */
         nd = _conioxlib_enum_drives(_conioxlib_drivenames, _conioxlib_drivecomments, 26);
         for (i = 0; i < (int) nd; i++)
@@ -5748,7 +5804,7 @@ else if ((key & 0xFF) == 0)
 
                 else if ((key == KBD_SPACE) || (key == KBD_INS))
                 {
-                        if ((strcmp(files[j].size, "\xF0 DIRECTORY \xF0") != 0) && (strcmp(files[j].size, "\xF0   DRIVE   \xF0") != 0) && (j <= last))
+                        if ((strcmp(files[j].size, "\xF0 DIRECTORY \xF0") != 0) && (strcmp(files[j].size, "\xF0   DRIVE   \xF0") != 0) && (j <= (int) last))
                         {
                                 files[j].selected++;
                                 files[j].selected = files[j].selected & 1;
@@ -5757,7 +5813,7 @@ else if ((key & 0xFF) == 0)
                                         nw, cw, lnames, files);
                         }
                         /* A mouse click marks the clicked entry and stays on it */
-                        if ((j < last) && (click == 0))
+                        if ((j < (int) last) && (click == 0))
                         {
                                 i++;
                                 j++;
@@ -5828,7 +5884,7 @@ else if ((key & 0xFF) == 0)
         {
                 /* Sentinel-free: use a plain flag instead of magic 0x0AAA */
                 int any_selected = 0;
-                for (i = 0; i <= last; i++)
+                for (i = 0; i <= (int) last; i++)
                 {
                         if (files[i].selected)
                         {
@@ -6420,7 +6476,9 @@ unsigned char conioxlib_fileselector (unsigned char *sdisk, char *sdir, char *na
 #endif
 #endif
 #if ((__WIN32__) || (__WINDOWS__) || (__NT__)) || (_WIN32)
-        WIN32_FIND_DATA ffd;
+        /* ANSI form: matches the FindFirstFileA/FindNextFileA calls below even when
+           the project defines UNICODE */
+        WIN32_FIND_DATAA ffd;
         void *h;
 #endif
         char tmp[80], dir[80];
@@ -6754,7 +6812,7 @@ void conioxlib_hello (const char *name, unsigned char commercial)
         _conioxlib_keyqtail = 0;
 #endif
         gettext(1, 1, 80, 25, oldb);
-        { struct text_info _ti; gettextinfo(&_ti); oldx = _ti.curx; oldy = _ti.cury; }
+        { struct text_info _ti; gettextinfo(&_ti); oldx = (unsigned char) _ti.curx; oldy = (unsigned char) _ti.cury; }
         _setcursortype(_NOCURSOR);
         textattr(CONIOXLIB_ATTR(LIGHTGRAY, BLACK));
         conioxlib_setpal(1);
@@ -7006,7 +7064,7 @@ void conioxlib_about (unsigned char commercial)
         {
                 return;
         }
-        { struct text_info _ti; gettextinfo(&_ti); oldx = _ti.curx; oldy = _ti.cury; }
+        { struct text_info _ti; gettextinfo(&_ti); oldx = (unsigned char) _ti.curx; oldy = (unsigned char) _ti.cury; }
         gettext(x1, y1, x2 + 2, y2 + 1, oldb);
         _setcursortype(_NOCURSOR);
         window(1, 1, _conioxlib_scr_w(), _conioxlib_scr_h());
@@ -7083,7 +7141,7 @@ void conioxlib_screensaver (void)
         static char CONIOXLIB_FARDATA oldb[8][5][10 * 5 * 2];
         unsigned int key;
 
-        { struct text_info _ti; gettextinfo(&_ti); oldx = _ti.curx; oldy = _ti.cury; }
+        { struct text_info _ti; gettextinfo(&_ti); oldx = (unsigned char) _ti.curx; oldy = (unsigned char) _ti.cury; }
         srand((unsigned int) time(0));
         /* Save the original screen */
         for (j = 0; j != 5; j++)
@@ -7328,7 +7386,7 @@ unsigned char conioxlib_exittodos (const char *name)
                                                 "Exit to DOS and finish program                                      ",
                                                 "Exit to DOS and continue running program                            "};
 
-        { struct text_info _ti; gettextinfo(&_ti); oldx = _ti.curx; oldy = _ti.cury; }
+        { struct text_info _ti; gettextinfo(&_ti); oldx = (unsigned char) _ti.curx; oldy = (unsigned char) _ti.cury; }
         oldb = conioxlib_savescr(20, 10, 62, 15);
         if (oldb == 0)
         {
@@ -7392,7 +7450,7 @@ void conioxlib_shell (unsigned short x1, unsigned short y1, unsigned short x2, u
         {
                 command = "";
         }
-        { struct text_info _ti; gettextinfo(&_ti); oldx = _ti.curx; oldy = _ti.cury; }
+        { struct text_info _ti; gettextinfo(&_ti); oldx = (unsigned char) _ti.curx; oldy = (unsigned char) _ti.cury; }
 #if ((__WIN32__) || (__WINDOWS__) || (__NT__)) || (_WIN32)
         /* On Windows the interpreter needs no frame: run it on the whole screen and
            restore the previous one when it exits */
@@ -7575,7 +7633,7 @@ unsigned char conioxlib_calendar (unsigned short x, unsigned short y, unsigned c
                 conioxlib_restorescr(x, y, x + 40, y + 11, oldb);
                 return(0);
         }
-        { struct text_info _ti; gettextinfo(&_ti); oldx = _ti.curx; oldy = _ti.cury; }
+        { struct text_info _ti; gettextinfo(&_ti); oldx = (unsigned char) _ti.curx; oldy = (unsigned char) _ti.cury; }
         /* Get the current date */
         curr_time = time(0);
         now = localtime(&curr_time);
@@ -7884,7 +7942,7 @@ unsigned char conioxlib_grid (unsigned short x1, unsigned short y1, unsigned cha
                 {
                         key = _conioxlib_pollkey();
                         /* Left button */
-                        if ((conioxlib_mousestatus.lclick != 0) && (conioxlib_mousestatus.x >= x1) && (conioxlib_mousestatus.x <= (x1 + 60)) && (conioxlib_mousestatus.y >= y1) && (conioxlib_mousestatus.y <= (y1 + ((noptions + 3) >> 2) - 1)))
+                        if ((conioxlib_mousestatus.lclick != 0) && (conioxlib_mousestatus.x >= (unsigned int) x1) && (conioxlib_mousestatus.x <= (unsigned int) x1 + 60u) && (conioxlib_mousestatus.y >= (unsigned int) y1) && (conioxlib_mousestatus.y <= (unsigned int) (y1 + ((noptions + 3) >> 2) - 1)))
                         {
                                 /* A click on an empty cell of the last row is ignored */
                                 x = (int) (((conioxlib_mousestatus.y - y1) << 2) + (((conioxlib_mousestatus.x - x1) / 15) & 3));
@@ -7980,7 +8038,7 @@ unsigned char conioxlib_helpindex (unsigned short x1, unsigned short y1, unsigne
         {
                 return(255);
         }
-        { struct text_info _ti; gettextinfo(&_ti); oldx = _ti.curx; oldy = _ti.cury; }
+        { struct text_info _ti; gettextinfo(&_ti); oldx = (unsigned char) _ti.curx; oldy = (unsigned char) _ti.cury; }
         _conioxlib_hint("Loading help...");
         /* Index comes from the topic cache: one scan of @headers, then only the names. */
         if (!_conioxlib_helpcache_ensure(name) || (_conioxlib_helpcache_n == 0))
@@ -8660,7 +8718,7 @@ unsigned char conioxlib_msgbox (const char *title, const char *msg, char buttons
         x2 = (unsigned short) (x1 + len + 3);
         y1 = 9;
         y2 = 14;
-        { struct text_info _ti; gettextinfo(&_ti); oldx = _ti.curx; oldy = _ti.cury; }
+        { struct text_info _ti; gettextinfo(&_ti); oldx = (unsigned char) _ti.curx; oldy = (unsigned char) _ti.cury; }
         oldb = conioxlib_savescr(x1, y1, x2 + 2, y2 + 1);
         if (oldb == 0)
         {
@@ -8715,7 +8773,7 @@ unsigned char conioxlib_inputbox (const char *title, const char *label, char *bu
         x2 = 62;
         y1 = 9;
         y2 = 15;
-        { struct text_info _ti; gettextinfo(&_ti); oldx = _ti.curx; oldy = _ti.cury; }
+        { struct text_info _ti; gettextinfo(&_ti); oldx = (unsigned char) _ti.curx; oldy = (unsigned char) _ti.cury; }
         oldb = conioxlib_savescr(x1, y1, x2 + 2, y2 + 1);
         if (oldb == 0)
         {
@@ -8779,7 +8837,7 @@ unsigned char conioxlib_inputmask (const char *title, const char *label, char *b
         x2 = 62;
         y1 = 9;
         y2 = 15;
-        { struct text_info _ti; gettextinfo(&_ti); oldx = _ti.curx; oldy = _ti.cury; }
+        { struct text_info _ti; gettextinfo(&_ti); oldx = (unsigned char) _ti.curx; oldy = (unsigned char) _ti.cury; }
         oldb = conioxlib_savescr(x1, y1, x2 + 2, y2 + 1);
         if (oldb == 0)
         {
@@ -8900,7 +8958,7 @@ unsigned char conioxlib_listbox (unsigned short x1, unsigned short y1, unsigned 
         {
                 return(255);
         }
-        { struct text_info _ti; gettextinfo(&_ti); oldx = _ti.curx; oldy = _ti.cury; }
+        { struct text_info _ti; gettextinfo(&_ti); oldx = (unsigned char) _ti.curx; oldy = (unsigned char) _ti.cury; }
         oldb = conioxlib_savescr(x1, y1, x2 + 2, y2 + 1);
         if (oldb == 0)
         {
